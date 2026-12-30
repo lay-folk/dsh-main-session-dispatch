@@ -32,6 +32,7 @@ const LINKS_PATH = `${LINKS_PREFIX}/links`
 const LINKS_ENDPOINT = 'links'
 const SPAWN_CHILD_PATH = `${LINKS_PREFIX}/spawn-child`
 const SPAWN_CHILD_ENDPOINT = 'spawn-child'
+const UNLINK_CHILD_ENDPOINT = 'unlink-child'
 
 const STATUS_LABELS = {
   starting: '启动中',
@@ -141,6 +142,8 @@ export function apply(ctx, config = {}) {
       }
     }
   } catch { /* 首次运行还没有 links.json */ }
+  const savedAtLoad = Object.keys(parentLinks)
+  let startupCleanupPromise = null
 
   function isAncestorOf(ancestorId, sessionId) {
     let cur = sessionId
@@ -153,6 +156,15 @@ export function apply(ctx, config = {}) {
     return false
   }
 
+  function saveParentLinks() {
+    try {
+      mkdirSync(stateDir, { recursive: true })
+      writeFileSync(linksFile, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), links: parentLinks }, null, 2), 'utf8')
+    } catch (error) {
+      warn(`${name}: could not persist parent links: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   function rememberParent(childId, parentId) {
     if (typeof childId !== 'string' || typeof parentId !== 'string' || childId === parentId) return
     if (parentLinks[childId] === parentId) return
@@ -160,12 +172,80 @@ export function apply(ctx, config = {}) {
     if (parentLinks[childId] !== undefined) return
     if (isAncestorOf(childId, parentId)) return
     parentLinks[childId] = parentId
+    saveParentLinks()
+  }
+
+  async function listLinkedBlankSessions() {
+    if (Object.keys(parentLinks).length === 0) return []
     try {
-      mkdirSync(stateDir, { recursive: true })
-      writeFileSync(linksFile, JSON.stringify({ version: 1, updatedAt: new Date().toISOString(), links: parentLinks }, null, 2), 'utf8')
+      const listed = await controller.list({}, AbortSignal.timeout(10_000))
+      const items = Array.isArray(listed?.items) ? listed.items : []
+      const blank = new Set()
+      for (const item of items) {
+        if (item && typeof item.sessionId === 'string' && item.blank === true) blank.add(item.sessionId)
+      }
+      return Object.keys(parentLinks).filter((id) => blank.has(id))
     } catch (error) {
-      warn(`${name}: could not persist parent links: ${error instanceof Error ? error.message : String(error)}`)
+      warn(`${name}: sessionController.list failed: ${error instanceof Error ? error.message : String(error)}`)
+      return null
     }
+  }
+
+  /**
+   * DSH 原生“新会话/工作区 +”会复用工作区里第一个空白会话（navigation.ts createInWorkspace）。
+   * “新开子会话”刚创建时也是空白会话；如果用户没在其中发首条消息、而是点了原生“新会话”，
+   * 这个空白会话就会被 DSH 当成新主会话复用。解除它尚未开始对话的临时父子关系。
+   */
+  async function unlinkBlankChild(childId) {
+    if (typeof childId !== 'string' || childId === '') return { removed: false, reason: 'invalid-session' }
+    if (parentLinks[childId] === undefined) return { removed: false, reason: 'not-linked' }
+    let listed
+    try {
+      listed = await controller.list({}, AbortSignal.timeout(10_000))
+    } catch (error) {
+      warn(`${name}: sessionController.list failed: ${error instanceof Error ? error.message : String(error)}`)
+      return { removed: false, reason: 'list-failed' }
+    }
+    const items = Array.isArray(listed?.items) ? listed.items : []
+    const item = items.find((entry) => entry?.sessionId === childId)
+    if (!item) return { removed: false, reason: 'not-found' }
+    if (item.blank !== true) return { removed: false, reason: 'not-blank' }
+    delete parentLinks[childId]
+    saveParentLinks()
+    return { removed: true, reason: 'removed' }
+  }
+
+  // 插件重启前遗留的空白会话链接一定是已放弃的临时关系（本进程尚未执行过 spawn-child）。
+  // 在首次读取 links 前清掉，这样升级后旧的异常缩进不会继续显示。
+  function cleanupStaleBlankLinks() {
+    if (startupCleanupPromise) return startupCleanupPromise
+    startupCleanupPromise = (async () => {
+      if (savedAtLoad.length === 0) return
+      let listed
+      try {
+        listed = await controller.list({}, AbortSignal.timeout(10_000))
+      } catch (error) {
+        warn(`${name}: startup sessionController.list failed: ${error instanceof Error ? error.message : String(error)}`)
+        return
+      }
+      const items = Array.isArray(listed?.items) ? listed.items : []
+      const blank = new Set()
+      for (const item of items) {
+        if (item && typeof item.sessionId === 'string' && item.blank === true) blank.add(item.sessionId)
+      }
+      let changed = false
+      for (const id of savedAtLoad) {
+        if (parentLinks[id] !== undefined && blank.has(id)) {
+          delete parentLinks[id]
+          changed = true
+        }
+      }
+      if (changed) {
+        saveParentLinks()
+        warn(`${name}: removed ${savedAtLoad.filter((id) => blank.has(id)).length} stale blank child link(s) on startup`)
+      }
+    })()
+    return startupCleanupPromise
   }
 
   function mountLinksRoute() {
@@ -189,8 +269,10 @@ export function apply(ctx, config = {}) {
         }
         const url = new URL(req.url ?? '/', 'http://localhost')
         if (req.method === 'GET' && url.pathname === LINKS_PATH) {
+          await cleanupStaleBlankLinks()
+          const blank = await listLinkedBlankSessions()
           res.writeHead(200, { 'content-type': 'application/json; charset=utf-8', 'cache-control': 'no-store' })
-          res.end(JSON.stringify({ links: parentLinks }))
+          res.end(JSON.stringify({ links: parentLinks, blank }))
           return
         }
         if (req.method === 'POST' && (url.pathname === LINKS_PATH || url.pathname === SPAWN_CHILD_PATH)) {
@@ -221,7 +303,8 @@ export function apply(ctx, config = {}) {
           const method = body && typeof body.method === 'string' ? body.method : null
           let result
           if (method === LINKS_ENDPOINT) {
-            result = { ok: true, value: { links: parentLinks } }
+            await cleanupStaleBlankLinks()
+            result = { ok: true, value: { links: parentLinks, blank: await listLinkedBlankSessions() } }
           } else if (method === SPAWN_CHILD_ENDPOINT) {
             try {
               const parentSessionId = body?.payload?.parentSessionId
@@ -235,6 +318,25 @@ export function apply(ctx, config = {}) {
                 ok: false,
                 error: {
                   code: 'spawn-child-failed',
+                  message: error instanceof Error ? error.message : String(error),
+                  details: {},
+                },
+              }
+            }
+          } else if (method === UNLINK_CHILD_ENDPOINT) {
+            try {
+              const sessionId = body?.payload?.sessionId
+              if (typeof sessionId !== 'string' || sessionId.trim() === '') {
+                throw new Error('缺少会话 ID')
+              }
+              const childId = sessionId.trim()
+              const outcome = await unlinkBlankChild(childId)
+              result = { ok: true, value: { sessionId: childId, ...outcome } }
+            } catch (error) {
+              result = {
+                ok: false,
+                error: {
+                  code: 'unlink-child-failed',
                   message: error instanceof Error ? error.message : String(error),
                   details: {},
                 },

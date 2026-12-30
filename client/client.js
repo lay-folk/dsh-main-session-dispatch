@@ -17,6 +17,7 @@
       var CHANNEL = '/dsh-main-session-dispatch';
       var ENDPOINT = 'links';
       var SPAWN_CHILD_ENDPOINT = 'spawn-child';
+      var UNLINK_CHILD_ENDPOINT = 'unlink-child';
       var STORAGE_KEY = 'dsh-main-session-dispatch.collapsed.v1';
       var INDENT_PX = 18;
       var SLOT_PX = 16;
@@ -227,6 +228,8 @@
 
       var state = {
         links: Object.create(null),
+        blank: null,
+        detached: new Set(),
         collapsed: loadCollapsed(),
         timer: 0,
         disposed: false,
@@ -234,6 +237,7 @@
         interval: 0,
         rpc: null,
         fetchFn: null,
+        ctx: null,
       };
       var collapsedSet = state.collapsed;
 
@@ -350,8 +354,28 @@
         row.style.removeProperty('--msp-indent');
       }
 
-      function applyLinks(raw) {
+      function applyLinks(raw, rawBlank) {
         var next = linkMapFrom(raw);
+        if (Array.isArray(rawBlank)) {
+          var blank = new Set();
+          for (var b = 0; b < rawBlank.length; b++) {
+            if (typeof rawBlank[b] === 'string') blank.add(rawBlank[b]);
+          }
+          state.blank = blank;
+        }
+        // 已发出解除请求的空白子会话在 host 确认前先在本地隐藏，避免仍被画成子级；
+        // host 已移除链接、或会话已经不再是空白（用户开始对话）时停止抑制。
+        state.detached.forEach(function (id) {
+          if (!(id in next)) {
+            state.detached.delete(id);
+            return;
+          }
+          if (state.blank && !state.blank.has(id)) {
+            state.detached.delete(id);
+            return;
+          }
+          delete next[id];
+        });
         var changed = Object.keys(next).length !== Object.keys(state.links).length;
         if (!changed) {
           var keys = Object.keys(next);
@@ -367,6 +391,7 @@
 
       function refreshLinks() {
         if (state.disposed) return;
+        if (state.ctx && state.detached.size > 0) retryDetachedUnlinks(state.ctx);
         function viaHttp() {
           if (state.disposed || !state.fetchFn) return;
           try {
@@ -374,7 +399,7 @@
               if (!res || !res.ok) return null;
               return res.json();
             }).then(function (data) {
-              if (data && data.links) applyLinks(data.links);
+              if (data && data.links) applyLinks(data.links, data.blank);
             }).catch(function () { /* 静默 */ });
           } catch (e) { /* 忽略 */ }
         }
@@ -382,7 +407,8 @@
           if (state.rpc) {
             Promise.resolve(state.rpc()).then(function (result) {
               if (result && result.ok) {
-                applyLinks(result.value && result.value.links);
+                var value = result.value || {};
+                applyLinks(value.links, value.blank);
                 return;
               }
               viaHttp();
@@ -399,6 +425,65 @@
           if (typeof ctx.get === 'function') return ctx.get(key);
         } catch (e) { /* 服务不可用 */ }
         return null;
+      }
+
+      function requestUnlink(ctx, childId) {
+        var connection = service(ctx, 'connection');
+        if (!connection || !connection.rpc || typeof connection.rpc.call !== 'function') {
+          return Promise.resolve(false);
+        }
+        try {
+          return Promise.resolve(connection.rpc.call(CHANNEL, UNLINK_CHILD_ENDPOINT, { sessionId: childId }))
+            .then(function (result) {
+              return !!(result && result.ok && result.value && result.value.removed);
+            })
+            .catch(function () { return false; });
+        } catch (e) {
+          return Promise.resolve(false);
+        }
+      }
+
+      function retryDetachedUnlinks(ctx) {
+        state.detached.forEach(function (id) {
+          requestUnlink(ctx, id);
+        });
+      }
+
+      // DSH 的“新会话/工作区 +”会复用工作区里第一个空白会话。若复用的是本插件刚
+      // “新开子会话”创建的空白会话，先解除它的临时父子关系，避免新会话默认缩进到旧父级下。
+      function dissolveBlankLinkedChildren(ctx) {
+        if (!state.blank) return 0;
+        var candidates = [];
+        Object.keys(state.links).forEach(function (id) {
+          if (state.blank.has(id) && !state.detached.has(id)) candidates.push(id);
+        });
+        for (var i = 0; i < candidates.length; i++) {
+          var id = candidates[i];
+          delete state.links[id];
+          state.detached.add(id);
+          requestUnlink(ctx, id);
+        }
+        if (candidates.length > 0) schedule(0);
+        return candidates.length;
+      }
+
+      function installNativeNewSessionGuard(ctx) {
+        var ws = service(ctx, 'uiWorkspace');
+        if (!ws || typeof ws.startSession !== 'function') return;
+        var original = ws.startSession;
+        function guardedStartSession() {
+          dissolveBlankLinkedChildren(ctx);
+          return original.apply(this, arguments);
+        }
+        try { ws.startSession = guardedStartSession; } catch (e) { return; }
+        if (ws.startSession !== guardedStartSession) return;
+        ctx.effect(function () {
+          return function () {
+            if (ws.startSession === guardedStartSession) {
+              try { ws.startSession = original; } catch (e) { /* 恢复失败不影响页面 */ }
+            }
+          };
+        }, 'dsh-main-session-dispatch: native new-session guard');
       }
 
       function createLinkedChild(ctx, parentSessionId) {
@@ -453,6 +538,8 @@
                 run: function () {
                   return createLinkedChild(ctx, parentSessionId).then(function (sessionId) {
                     state.links[sessionId] = parentSessionId;
+                    if (!state.blank) state.blank = new Set();
+                    state.blank.add(sessionId);
                     if (state.collapsed.has(parentSessionId)) {
                       state.collapsed.delete(parentSessionId);
                       saveCollapsed(state.collapsed);
@@ -468,6 +555,7 @@
       }
 
       function installTree(ctx) {
+        state.ctx = ctx;
         state.fetchFn = function () {
           return root.fetch(CHANNEL + '/' + ENDPOINT, { credentials: 'same-origin', cache: 'no-store' });
         };
@@ -504,6 +592,25 @@
         }
         document.addEventListener('click', onRowClick, true);
 
+        function onNativeNewSessionClick(event) {
+          if (event.defaultPrevented) return;
+          if (event.button !== undefined && event.button !== 0) return;
+          var target = event.target;
+          if (!target || !target.closest) return;
+          var button = target.closest('button,[role="button"]');
+          if (!button) return;
+          var aria = button.getAttribute ? (button.getAttribute('aria-label') || '') : '';
+          if (/(新建会话|新会话|new session|new chat)/i.test(aria)) dissolveBlankLinkedChildren(ctx);
+        }
+        function onNativeNewSessionKey(event) {
+          if (event.defaultPrevented) return;
+          if (!(event.ctrlKey || event.metaKey) || !event.altKey) return;
+          if (String(event.key || '').toLowerCase() !== 'n') return;
+          dissolveBlankLinkedChildren(ctx);
+        }
+        document.addEventListener('click', onNativeNewSessionClick, true);
+        document.addEventListener('keydown', onNativeNewSessionKey, true);
+
         ctx.effect(function () {
           state.disposed = false;
           state.observer = new MutationObserver(function () { schedule(30); });
@@ -517,6 +624,8 @@
             if (state.interval) { clearInterval(state.interval); state.interval = 0; }
             if (state.observer) { state.observer.disconnect(); state.observer = null; }
             document.removeEventListener('click', onRowClick, true);
+            document.removeEventListener('click', onNativeNewSessionClick, true);
+            document.removeEventListener('keydown', onNativeNewSessionKey, true);
           };
         }, 'dsh-main-session-dispatch: sidebar tree');
       }
@@ -531,14 +640,27 @@
         });
       }
 
-      return {
+      var plugin = {
         inject: ['slots', 'connection', 'contextMenus', 'uiWorkspace'],
         apply: function (ctx) {
           installStyles(ctx);
           installTree(ctx);
           installContextMenu(ctx);
+          installNativeNewSessionGuard(ctx);
         },
       };
+      if (root.__MSP_TEST__) {
+        plugin.__test = {
+          state: state,
+          applyLinks: applyLinks,
+          dissolveBlankLinkedChildren: dissolveBlankLinkedChildren,
+          requestUnlink: requestUnlink,
+          retryDetachedUnlinks: retryDetachedUnlinks,
+          installContextMenu: installContextMenu,
+          installNativeNewSessionGuard: installNativeNewSessionGuard,
+        };
+      }
+      return plugin;
     },
   });
 })(typeof window === 'undefined' ? undefined : window);

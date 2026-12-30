@@ -18,4 +18,18 @@
 
 0.3.0 起，在任意会话的右键菜单中提供「新开子会话」：host 通过 `sessionController.create` 在同一工作区创建一个新的空白普通主会话，记录父子关系后由客户端打开它。新会话自动出现在父会话下方的树形分支中。
 
-启用新版本需要重启 DSH，让 host 插件挂载 `/dsh-main-session-dispatch/links`、`/spawn-child` 路由并加载更新后的客户端模块。
+DSH 原生的「新会话」/工作区「+」/快捷键会复用同一工作区里第一个空白会话。0.3.1 起修复了「新开子会话」的空白会话被原生新建会话复用后仍缩进在旧父级下的问题：
+
+- 触发原生新建会话时，客户端会先解除尚未开始对话（`blank: true`）的派生会话的临时父子关系，并对本地树做乐观隐藏；已发出首条消息的真实子会话不受影响。
+- host 的 `unlink-child` 只允许解除 `blank: true` 的父子链接；`/links`（GET 与 RPC）返回 `{ links, blank }`，其中 `blank` 是仍为空白的已链接会话 ID 列表。
+- 插件启动/首次读取 links 时，会清理上次进程遗留的空白子会话链接，避免升级重启后旧缩进残留。
+
+## 测试
+
+```bash
+npm test
+```
+
+测试使用 Node 内置 `node:test`，覆盖 host 的链接/解除/启动清理/非空白保护，以及客户端本地隐藏、重试、`uiWorkspace.startSession` 拦截与右键菜单竞态。
+
+启用新版本需要重启 DSH，让 host 插件挂载 `/dsh-main-session-dispatch/links`、`/spawn-child` 路由（RPC 方法 `unlink-child`）并加载更新后的客户端模块。
