@@ -1,0 +1,42 @@
+{
+  "name": "dsh-main-session-dispatch",
+  "version": "0.3.0",
+  "license": "MIT",
+  "author": "lay-folk",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/lay-folk/dsh-main-session-dispatch.git"
+  },
+  "homepage": "https://github.com/lay-folk/dsh-main-session-dispatch#readme",
+  "type": "module",
+  "main": "index.js",
+  "exports": {
+    ".": "./index.js",
+    "./client": "./client/client.js",
+    "./locale/*.json": "./locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "index.js",
+    "client/client.js",
+    "cordis.patch.yml",
+    "locale/*.json",
+    "README.md"
+  ],
+  "description": "Dispatch work to ordinary top-level DSH main sessions and report results back to the dispatching session.",
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web",
+      "immediately": true,
+      "inject": [
+        "@deepseek-ai/dsh-client-connection",
+        "@deepseek-ai/dsh-client-ui-slots",
+        "@deepseek-ai/dsh-client-ui-context-menu",
+        "@deepseek-ai/dsh-client-ui-workspace"
+      ]
+    }
+  }
+}

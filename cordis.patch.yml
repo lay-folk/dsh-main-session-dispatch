@@ -1,0 +1,6 @@
+# Bundle patch for dsh-main-session-dispatch.
+# Install from this directory with plugin_manager install_bundle (target: E:\DSH\main-session-dispatch).
+- insert:
+    - id: main-session-dispatch
+      name: dsh-main-session-dispatch
+      config: {}

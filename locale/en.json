@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Main session dispatch",
+    "description": "Dispatch work to ordinary top-level DSH main sessions and report results back to the dispatching session."
+  }
+}
